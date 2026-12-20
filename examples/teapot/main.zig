@@ -1,8 +1,8 @@
 const std = @import("std");
 const sdl = @import("sdl");
-const utils = @import("utils");
-const zm = @import("zm");
 const root = @import("renderer");
+const zm = root.zm;
+const utils = root.utils;
 const math = root.math;
 
 const Allocator = std.mem.Allocator;
@@ -11,6 +11,8 @@ const Vec = zm.Vec;
 const Mat = zm.Mat;
 const Quat = zm.Quat;
 const Plane = math.Plane;
+
+const Buffer = utils.Buffer;
 
 pub fn main(init: std.process.Init) !void {
     const assets_path = init.minimal.args.vector[1];
@@ -27,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     const window = try sdl.video.Window.init("teapot example", 400, 400, .{ .resizable = true });
     defer window.deinit();
 
-    var fps = sdl.extras.FramerateCapper(f32){ .mode = .{ .limited = 60 } };
+    var fps = sdl.extras.FramerateCapper(f32){ .mode = .{ .limited = 180 } };
 
     const win_size = try window.getSize();
     const win_width = win_size[0];
@@ -36,8 +38,8 @@ pub fn main(init: std.process.Init) !void {
     const surface = try window.getSurface();
     const pixels = surface.getPixels().?;
 
-    var render = utils.Buffer(u8, 4).from(win_width, win_height, pixels);
-    var depth = try utils.Buffer(f32, 1).init(gpa, win_width, win_height);
+    var render = Buffer(.{ .value_type = u8, .chunk_size = 4 }).from(win_width, win_height, pixels);
+    var depth = try Buffer(.{ .value_type = f32 }).init(gpa, win_width, win_height);
     defer depth.deinit(gpa);
 
     var temp1: [1024]u8 = undefined;
@@ -46,7 +48,9 @@ pub fn main(init: std.process.Init) !void {
 
     var temp2: [1024]u8 = undefined;
     const texture_path = try std.mem.printSentinel(&temp2, "{s}/stone.png", .{assets_path}, 0);
-    const texture = try loadTexture(gpa, texture_path);
+    var texture = try loadTexture(gpa, texture_path);
+
+    toRgba(&texture);
 
     const vertices = obj[0];
     const tex_coords = obj[1];
@@ -64,46 +68,65 @@ pub fn main(init: std.process.Init) !void {
         .wrap_mode_u = .Repeat,
         .wrap_mode_v = .Repeat,
         .filter_mode = .Linear,
+        // .filter_mode = .Nearest,
     };
 
-    var renderer = root.Renderer{
-        .surface = &render,
-        .depth_buf = &depth,
+    var data = root.RendererData.default;
 
-        .eye_pos = zm.f32x4(0, 0, -7.5, 1),
-        .aspect = @as(f32, @floatFromInt(render.width)) / @as(f32, @floatFromInt(render.height)),
+    data.surface = &render;
+    data.depth_buf = &depth;
 
-        .vertices = vertices,
-        .tex_coords = tex_coords,
-        .indices = indices,
-        .model_mat = zm.translation(0, -2, 0),
+    data.vertices = vertices;
+    data.tex_coords = tex_coords;
+    data.indices = indices;
 
-        .texture = &texture,
-        .sampler = sampler,
+    data.texture = &texture;
+    data.sampler = sampler;
 
-        .cull_mode = .Back,
-    };
+    data.cull_mode = .Back;
+
+    var renderer = try root.Renderer.init(data);
+    defer renderer.deinit();
 
     const keys: []bool = try gpa.alloc(bool, @typeInfo(sdl.Scancode).@"enum".field_names.len);
     defer gpa.free(keys);
 
     const speed = 5;
 
+    var rot_timer: f32 = 0;
+    var pos_z: f32 = -7.5;
+
     var running = true;
     while (running) {
         const dt = fps.delay();
-        // std.debug.print("dt: {}\n", .{@trunc(1 / dt)});
+        rot_timer += dt;
+
+        const model_pos = zm.translation(0, -2, 0);
+        const model_rot = zm.rotationY(rot_timer);
+
+        const proj_mat = zm.perspectiveFovLh(std.math.pi / 3.0, @as(f32, @floatFromInt(render.width)) / @as(f32, @floatFromInt(render.height)), 0.1, 100);
+        const view_mat = zm.lookToLh(.{ 0, 0, pos_z, 1 }, .{ 0, 0, 1, 0 }, .{ 0, 1, 0, 0 });
+        const model_mat = zm.mul(model_pos, model_rot);
+
+        const mvp = zm.mul(model_mat, zm.mul(view_mat, proj_mat));
+        renderer.data.mvp = mvp;
 
         render.clear(.{ 0, 0, 0, 255 });
         depth.clear(std.math.inf(f32));
 
         if (keys[@backingInt(sdl.Scancode.w)])
-            renderer.eye_pos[2] += speed * dt;
+            pos_z += speed * dt;
 
         if (keys[@backingInt(sdl.Scancode.s)])
-            renderer.eye_pos[2] -= speed * dt;
+            pos_z -= speed * dt;
 
-        try renderer.draw();
+        try renderer.draw(init.io, gpa);
+
+        // for (0..depth.width) |x| {
+        //     for (0..depth.height) |y| {
+        //         render.setPos(x, y, root.math.lerpColor(.{ 0, 0, 0, 255 }, .{ 255, 255, 255, 255 }, std.math.clamp(1 / depth.getPos(x, y), 0, 1)));
+        //     }
+        // }
 
         try window.updateSurface();
 
@@ -117,8 +140,6 @@ pub fn main(init: std.process.Init) !void {
                     render = .from(@intCast(size.width), @intCast(size.height), new_pixels);
                     depth.deinit(gpa);
                     depth = try .init(gpa, @intCast(size.width), @intCast(size.height));
-
-                    renderer.aspect = @as(f32, @floatFromInt(render.width)) / @as(f32, @floatFromInt(render.height));
                 },
                 .key_down => |key| {
                     if (key.scancode) |scancode|
@@ -133,7 +154,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 }
-
+fn toRgba(buf: *utils.Buffer(.{ .value_type = u8, .chunk_size = 4 })) void {
+    for (0..buf.width) |x| {
+        for (0..buf.height) |y| {
+            const t = buf.getPos(x, y);
+            buf.setPos(x, y, .{ t[2], t[1], t[0], t[3] });
+        }
+    }
+}
 fn loadObj(gpa: Allocator, io: std.Io, path: []const u8) !struct { []Vec, []Vec, []usize } {
     var vertices = try std.ArrayList(Vec).initCapacity(gpa, 128);
     var tex_coords = try std.ArrayList(Vec).initCapacity(gpa, 128);
@@ -278,7 +306,7 @@ fn loadObj(gpa: Allocator, io: std.Io, path: []const u8) !struct { []Vec, []Vec,
         array_indices,
     };
 }
-pub fn loadTexture(gpa: Allocator, path: [:0]const u8) !utils.Buffer(u8, 4) {
+pub fn loadTexture(gpa: Allocator, path: [:0]const u8) !utils.Buffer(.{ .value_type = u8, .chunk_size = 4 }) {
     const file = blk: {
         const temp = try sdl.image.loadFile(path);
         defer temp.deinit();
@@ -289,7 +317,7 @@ pub fn loadTexture(gpa: Allocator, path: [:0]const u8) !utils.Buffer(u8, 4) {
     const height = file.getHeight();
 
     const pixels = file.getPixels().?;
-    const buffer = try utils.Buffer(u8, 4).init(gpa, width, height);
+    const buffer = try utils.Buffer(.{ .value_type = u8, .chunk_size = 4 }).init(gpa, width, height);
 
     @memcpy(buffer.values[0..], pixels[0..]);
 

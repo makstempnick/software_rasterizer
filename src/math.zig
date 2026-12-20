@@ -15,8 +15,8 @@ pub const up = zm.f32x4(0, 1, 0, 0);
 pub const forward = zm.f32x4(0, 0, 1, 0);
 
 pub const Line = [2]Vec;
-pub const Plane = [2]Vec;
-pub const Triangle = [3]Vec;
+pub const WorldTriangle = [3]Vec;
+pub const ScreenTriangle = [3][2]usize;
 
 pub const RGBA = [4]u8;
 
@@ -39,12 +39,8 @@ pub fn remRot(rot: f32) f32 {
 
     return rot;
 }
-pub fn distToPlane(point: Vec, plane: Plane) f32 {
-    const dot = zm.dot3(plane[0], plane[1]);
-    return point[0] * plane[1][0] + point[1] * plane[1][1] + point[2] * plane[1][2] - dot[0];
-}
 
-pub fn getTriangleFlipped(tri: Triangle) Triangle {
+pub fn getTriangleFlipped(tri: WorldTriangle) WorldTriangle {
     var new = tri;
 
     new[0] = tri[2];
@@ -52,47 +48,79 @@ pub fn getTriangleFlipped(tri: Triangle) Triangle {
 
     return new;
 }
-pub fn isTriangleCulled(tri: Triangle, mode: root.CullMode) bool {
+pub fn isTriangleCulled(tri: WorldTriangle, mode: root.CullMode) bool {
     return switch (mode) {
-        .Back => zm.dot3(-getTriangleMiddle(tri), getTriangleNormal(tri))[0] < 0,
-        .Front => zm.dot3(-getTriangleMiddle(tri), getTriangleNormal(tri))[0] > 0,
+        .Back => getTriangleNormal(tri)[2] > 0,
+        .Front => getTriangleNormal(tri)[2] < 0,
         .None => false,
     };
 }
-pub fn getTriangleMiddle(tri: Triangle) Vec {
+pub fn getTriangleMiddle(tri: WorldTriangle) Vec {
     return (tri[0] + tri[1] + tri[2]) / zm.f32x4s(3);
 }
-pub fn getTriangleNormal(tri: Triangle) Vec {
+pub fn getTriangleNormal(tri: WorldTriangle) Vec {
     const u = tri[1] - tri[0];
     const v = tri[2] - tri[0];
 
-    const x = u[1] * v[2] - u[2] * v[1];
-    const y = u[2] * v[0] - u[0] * v[2];
-    const z = u[0] * v[1] - u[1] * v[0];
-
-    return zm.normalize3(zm.f32x4(x, y, z, 0));
+    return zm.normalize3(zm.cross3(u, v));
 }
-pub fn screenProjTri(in: Triangle) Triangle {
-    var new: Triangle = undefined;
+pub fn getTriangleSizeApprox(tri: ScreenTriangle) usize {
+    const x0: i32 = @intCast(tri[0][0]);
+    const y0: i32 = @intCast(tri[0][1]);
 
-    for (0..3) |i|
-        new[i] = zm.f32x4((in[i][0] / in[i][3] + 1) / 2, (in[i][1] / in[i][3] + 1) / 2, 0, 1);
+    const x1: i32 = @intCast(tri[1][0]);
+    const y1: i32 = @intCast(tri[1][1]);
+
+    const x2: i32 = @intCast(tri[2][0]);
+    const y2: i32 = @intCast(tri[2][1]);
+
+    const ax: usize = @intCast(@abs(x0 - x1));
+    const bx: usize = @intCast(@abs(x1 - x2));
+    const cx: usize = @intCast(@abs(x2 - x0));
+
+    const ay: usize = @intCast(@abs(y0 - y1));
+    const by: usize = @intCast(@abs(y1 - y2));
+    const cy: usize = @intCast(@abs(y2 - y0));
+
+    const a = ax + ay;
+    const b = bx + by;
+    const c = cx + cy;
+
+    return a + b + c;
+}
+pub fn screenProjTri(in: WorldTriangle) WorldTriangle {
+    var new: WorldTriangle = undefined;
+
+    for (0..3) |i| {
+        new[i] = scaleVec(in[i]);
+
+        new[i][0] += 1;
+        new[i][0] /= 2;
+
+        new[i][1] += 1;
+        new[i][1] /= 2;
+
+        new[i][2] += 1;
+        new[i][2] /= 2;
+    }
 
     return new;
 }
+pub fn scaleVec(in: Vec) Vec {
+    if (in[3] == 0)
+        return in;
 
-pub fn linePlaneIntersection(line: Line, plane: Plane, t: *Vec) Vec {
-    const dot = zm.dot3(plane[0], plane[1]);
-    const a = zm.dot3(line[0], plane[1]);
-    const b = zm.dot3(line[1], plane[1]);
-
-    t.* = (dot - a) / (b - a);
-    const dist = line[1] - line[0];
-    const to_intersect = dist * t.*;
-    return line[0] + to_intersect;
+    return in / zm.f32x4s(in[3]);
 }
 
-pub fn clipTriangle(in_tri: Triangle, in_tex: Triangle, plane: Plane, out_tris: []Triangle, out_texs: []Triangle) usize {
+pub fn getDistRatio(a: Vec, b: Vec, comptime coord: usize, sign: f32) f32 {
+    const d0 = a[coord] - a[3] * sign;
+    const d1 = b[coord] - b[3] * sign;
+
+    return d0 / (d0 - d1);
+}
+
+pub fn clipTriangle(in_tri: WorldTriangle, in_tex: WorldTriangle, comptime coord: usize, plane_sign: f32, out_tris: []WorldTriangle, out_texs: []WorldTriangle) usize {
     var inside_indices: [3]usize = undefined;
     var inside_count: usize = 0;
 
@@ -100,12 +128,14 @@ pub fn clipTriangle(in_tri: Triangle, in_tex: Triangle, plane: Plane, out_tris: 
     var outside_count: usize = 0;
 
     for (0..in_tri.len) |i| {
-        if (zm.dot3(in_tri[i] - plane[0], plane[1])[0] >= 0) {
-            inside_indices[inside_count] = i;
-            inside_count += 1;
-        } else {
+        const outside = (in_tri[i][coord] < -in_tri[i][3] and plane_sign < 0) or (in_tri[i][coord] > in_tri[i][3] and plane_sign > 0);
+
+        if (outside) {
             outside_indices[outside_count] = i;
             outside_count += 1;
+        } else {
+            inside_indices[inside_count] = i;
+            inside_count += 1;
         }
     }
 
@@ -119,42 +149,78 @@ pub fn clipTriangle(in_tri: Triangle, in_tex: Triangle, plane: Plane, out_tris: 
     }
 
     if (inside_count == 1) {
-        var t = zm.f32x4s(0);
+        const vert0 = in_tri[inside_indices[0]];
+        const vert1 = in_tri[outside_indices[0]];
+        const vert2 = in_tri[outside_indices[1]];
 
-        out_tris[0][0] = in_tri[inside_indices[0]];
-        out_texs[0][0] = in_tex[inside_indices[0]];
+        const tex0 = in_tex[inside_indices[0]];
+        const tex1 = in_tex[outside_indices[0]];
+        const tex2 = in_tex[outside_indices[1]];
 
-        out_tris[0][1] = linePlaneIntersection(.{ in_tri[inside_indices[0]], in_tri[outside_indices[0]] }, plane, &t);
-        out_texs[0][1] = zm.lerp(in_tex[inside_indices[0]], in_tex[outside_indices[0]], t[0]);
+        const t0 = getDistRatio(vert0, vert1, coord, plane_sign);
+        const t1 = getDistRatio(vert0, vert2, coord, plane_sign);
 
-        out_tris[0][2] = linePlaneIntersection(.{ in_tri[inside_indices[0]], in_tri[outside_indices[1]] }, plane, &t);
-        out_texs[0][2] = zm.lerp(in_tex[inside_indices[0]], in_tex[outside_indices[1]], t[0]);
+        out_tris[0][0] = vert0;
+        out_tris[0][1] = zm.lerp(vert0, vert1, t0);
+        out_tris[0][2] = zm.lerp(vert0, vert2, t1);
+
+        out_texs[0][0] = tex0;
+        out_texs[0][1] = zm.lerp(tex0, tex1, t0);
+        out_texs[0][2] = zm.lerp(tex0, tex2, t1);
+
+        if (std.math.sign(getTriangleNormal(out_tris[0])[2]) != std.math.sign(getTriangleNormal(in_tri)[2])) {
+            out_tris[0] = getTriangleFlipped(out_tris[0]);
+            out_texs[0] = getTriangleFlipped(out_texs[0]);
+        }
 
         return 1;
     }
 
     if (inside_count == 2) {
-        var t = zm.f32x4s(0);
+        // so you were too tired to work on this
+        // which is an excuse not to work on this
+        // but basically HERE you need to check the order
+        // and swap vert0 with vert2 if its wrong
+        // so you can just check the inside indices and prob compare them somehow
 
-        out_tris[0][0] = in_tri[inside_indices[0]];
-        out_texs[0][0] = in_tex[inside_indices[0]];
+        const vert0 = in_tri[inside_indices[0]];
+        const vert1 = in_tri[inside_indices[1]];
+        const vert2 = in_tri[outside_indices[0]];
 
-        out_tris[0][1] = in_tri[inside_indices[1]];
-        out_texs[0][1] = in_tex[inside_indices[1]];
+        const tex0 = in_tex[inside_indices[0]];
+        const tex1 = in_tex[inside_indices[1]];
+        const tex2 = in_tex[outside_indices[0]];
 
-        out_tris[0][2] = linePlaneIntersection(.{ in_tri[inside_indices[0]], in_tri[outside_indices[0]] }, plane, &t);
-        out_texs[0][2] = zm.lerp(in_tex[inside_indices[0]], in_tex[outside_indices[0]], t[0]);
+        const t0 = getDistRatio(vert0, vert2, coord, plane_sign);
+        const t1 = getDistRatio(vert1, vert2, coord, plane_sign);
+
+        out_tris[0][0] = vert0;
+        out_tris[0][1] = vert1;
+        out_tris[0][2] = zm.lerp(vert0, vert2, t0);
+
+        out_texs[0][0] = tex0;
+        out_texs[0][1] = tex1;
+        out_texs[0][2] = zm.lerp(tex0, tex2, t0);
 
         //
 
-        out_tris[1][0] = in_tri[inside_indices[1]];
-        out_texs[1][0] = in_tex[inside_indices[1]];
-
+        out_tris[1][0] = vert1;
         out_tris[1][1] = out_tris[0][2];
-        out_texs[1][1] = out_texs[0][2];
+        out_tris[1][2] = zm.lerp(vert1, vert2, t1);
 
-        out_tris[1][2] = linePlaneIntersection(.{ in_tri[inside_indices[1]], in_tri[outside_indices[0]] }, plane, &t);
-        out_texs[1][2] = zm.lerp(in_tex[inside_indices[1]], in_tex[outside_indices[0]], t[0]);
+        out_texs[1][0] = tex1;
+        out_texs[1][1] = out_texs[0][2];
+        out_texs[1][2] = zm.lerp(tex1, tex2, t1);
+
+        if (std.math.sign(getTriangleNormal(out_tris[0])[2]) != std.math.sign(getTriangleNormal(in_tri)[2])) {
+            out_tris[0] = getTriangleFlipped(out_tris[0]);
+            out_texs[0] = getTriangleFlipped(out_texs[0]);
+        }
+
+        if (std.math.sign(getTriangleNormal(out_tris[1])[2]) != std.math.sign(getTriangleNormal(in_tri)[2])) {
+            out_tris[1] = getTriangleFlipped(out_tris[1]);
+            out_texs[1] = getTriangleFlipped(out_texs[1]);
+        }
 
         return 2;
     }
@@ -164,22 +230,22 @@ pub fn clipTriangle(in_tri: Triangle, in_tex: Triangle, plane: Plane, out_tris: 
 
 //
 
-pub fn drawLine(buf: Buffer(u8, 4), x0: i32, y0: i32, x1: i32, y1: i32) void {
+pub fn drawLine(comptime config: root.utils.Config, buf: *Buffer(config), value: anytype, x0: i32, y0: i32, x1: i32, y1: i32) void {
     if (@abs(x1 - x0) > @abs(y1 - y0)) {
         if (x1 > x0) {
-            drawLineH(buf, x0, y0, x1, y1);
+            drawLineH(config, buf, value, x0, y0, x1, y1);
         } else {
-            drawLineH(buf, x1, y1, x0, y0);
+            drawLineH(config, buf, value, x1, y1, x0, y0);
         }
     } else {
         if (y1 > y0) {
-            drawLineV(buf, x0, y0, x1, y1);
+            drawLineV(config, buf, value, x0, y0, x1, y1);
         } else {
-            drawLineV(buf, x1, y1, x0, y0);
+            drawLineV(config, buf, value, x1, y1, x0, y0);
         }
     }
 }
-fn drawLineH(buf: Buffer(u8, 4), x0: i32, y0: i32, x1: i32, y1: i32) void {
+fn drawLineH(comptime config: root.utils.Config, buf: *Buffer(config), value: anytype, x0: i32, y0: i32, x1: i32, y1: i32) void {
     const dx = x1 - x0;
     var dy = y1 - y0;
 
@@ -197,7 +263,7 @@ fn drawLineH(buf: Buffer(u8, 4), x0: i32, y0: i32, x1: i32, y1: i32) void {
         const final_x = x0 + @as(i32, @intCast(x));
 
         if (final_x > 0 and final_x < buf.width and y > 0 and y < buf.height)
-            buf.setPos(@intCast(final_x), @intCast(y), .{ 255, 0, 0, 255 });
+            buf.setPos(@intCast(final_x), @intCast(y), value);
 
         if (p >= 0) {
             y += dir;
@@ -207,7 +273,8 @@ fn drawLineH(buf: Buffer(u8, 4), x0: i32, y0: i32, x1: i32, y1: i32) void {
         }
     }
 }
-fn drawLineV(buf: Buffer(u8, 4), x0: i32, y0: i32, x1: i32, y1: i32) void {
+
+fn drawLineV(comptime config: root.utils.Config, buf: *Buffer(config), value: anytype, x0: i32, y0: i32, x1: i32, y1: i32) void {
     const dy = y1 - y0;
     var dx = x1 - x0;
 
@@ -225,7 +292,7 @@ fn drawLineV(buf: Buffer(u8, 4), x0: i32, y0: i32, x1: i32, y1: i32) void {
         const final_y = y0 + @as(i32, @intCast(y));
 
         if (x > 0 and x < buf.width and final_y > 0 and final_y < buf.height)
-            buf.setPos(@intCast(x), @intCast(final_y), .{ 255, 0, 0, 255 });
+            buf.setPos(@intCast(x), @intCast(final_y), value);
 
         if (p >= 0) {
             x += dir;

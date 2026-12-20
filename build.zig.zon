@@ -12,8 +12,8 @@
             .hash = "zmath-0.11.0-dev-wjwivaAtAwA7W0_rRXAqdwjWGigw6_pxgsYtAdjUbqUj",
         },
         .buffer_utils = .{
-            .url = "git+https://github.com/makstempnick/buffer_utils#5da8d9134e88907deafc698c4e094491bddde995",
-            .hash = "buffer_utils-0.0.2-cnezvlgbAACe9t1uXYnY-beKY0U3PXB0H16P39CS8wgh",
+            .url = "git+https://github.com/makstempnick/buffer_utils#960a2924290c6490f32f9e9bee31ef9ca571814c",
+            .hash = "buffer_utils-0.0.3-cnezvk8jAABQPOm-CZalrLOy0g3RANr-8hXkShyGNNnc",
         },
     },
     .fingerprint = 0x238c883eb9050022,
